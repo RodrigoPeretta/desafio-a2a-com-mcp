@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from a2a.server.context import ServerCallContext
 from a2a.server.tasks import InMemoryTaskStore
-from a2a.types import Task
+from a2a.types import Message, Task
 
 
 class TaskStoreComHistoricoCompleto(InMemoryTaskStore):
@@ -18,17 +18,23 @@ class TaskStoreComHistoricoCompleto(InMemoryTaskStore):
     """
 
     async def save(self, task: Task, context: ServerCallContext) -> None:
-        copia = Task()
-        copia.CopyFrom(task)
-        mensagens = list(copia.history)
-        if copia.status.HasField("message"):
-            mensagens.append(copia.status.message)
+        # Normaliza o próprio objeto (não uma cópia): o SDK monta a resposta do
+        # SendMessage a partir dele, e assim resposta e GetTask mostram o mesmo history.
+        mensagens = [_copiar(m) for m in task.history]
+        if task.status.HasField("message"):
+            mensagens.append(_copiar(task.status.message))
         vistos: set[str] = set()
         unicas = []
         for m in mensagens:
             if m.message_id not in vistos:
                 vistos.add(m.message_id)
                 unicas.append(m)
-        del copia.history[:]
-        copia.history.extend(unicas)
-        await super().save(copia, context)
+        del task.history[:]
+        task.history.extend(unicas)
+        await super().save(task, context)
+
+
+def _copiar(m: Message) -> Message:
+    copia = Message()
+    copia.CopyFrom(m)
+    return copia
