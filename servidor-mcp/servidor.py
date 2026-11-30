@@ -5,14 +5,22 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
 import dominio
-from mcp.server.elicitation import CancelledElicitation, DeclinedElicitation, ElicitationResult
-from mcp.server.mcpserver import MCPServer
+from mcp.server.elicitation import render_elicitation_schema
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.server.mcpserver.resolve import Elicit, Resolve
 from mcp.server.request_state import RequestStateSecurity
+from mcp.shared.exceptions import MCPError
+from mcp_types import (
+    INVALID_PARAMS,
+    MISSING_REQUIRED_CLIENT_CAPABILITY,
+    ElicitRequest,
+    ElicitRequestFormParams,
+    ElicitResult,
+    InputRequiredResult,
+)
 from pydantic import BaseModel, Field, create_model
 
 PORTA = int(os.environ.get("MCP_PORT", "7301"))
@@ -22,6 +30,8 @@ VALIDADE_DO_REQUEST_STATE = 600  # segundos (10 min); o enunciado pede entre 5 e
 def _seguranca_do_request_state() -> RequestStateSecurity:
     """Chave fixa vinda do ambiente: o lacre continua válido depois de reiniciar o processo.
 
+    O SDK cifra e autentica o requestState (AES-256-GCM), amarra o token à tool e ao
+    digest dos argumentos, e o rejeita depois da validade (-32602 nos três casos).
     (O padrão do SDK gera uma chave aleatória por processo, o que quebraria o retry pós-restart.)
     """
     segredo = os.environ.get("REQUEST_STATE_SECRET")
@@ -167,45 +177,95 @@ def _schema_da_escolha(opcoes: list[str]) -> type[EscolhaDeSala]:
     )
 
 
-def escolha_de_sala(sala: str, inicio: str, fim: str) -> Elicit[EscolhaDeSala] | None:
-    """Resolver MRTR: roda antes da tool. Sala livre → None (nada a perguntar).
+# Chave da pergunta no inputRequests. O enunciado deixa livre; usamos a mesma dos
+# exemplos de wire para que os corpos de exemplos/wire/04 e 11 funcionem como estão.
+CHAVE_DA_PERGUNTA = "__main__:escolha_de_sala"
+MENSAGEM_DA_PERGUNTA = "A sala pedida esta ocupada nesse intervalo. Escolha uma alternativa."
+VERSAO_DO_ESTADO = 1
 
-    Ocupada → devolve um Elicit; o SDK responde input_required com a pergunta e um
-    requestState lacrado. No retry, este resolver roda de novo, gera a MESMA pergunta,
-    e o SDK entrega a resposta do cliente para a tool. Nada fica guardado em memória.
-    """
+
+def _reservar(sala: str, inicio: str, fim: str, responsavel: str) -> ReservaOut:
+    """Valida, confere conflito e grava. Erros de regra viram isError com a mensagem exata."""
+    try:
+        ini, fi = dominio.validar(sala, inicio, fim)
+    except dominio.RegraVioladaError as e:
+        raise ToolError(str(e)) from None
+    if dominio.conflitos(sala, ini, fi):
+        raise ToolError(f"Sala ocupada no intervalo: {sala}")
+    r = dominio.criar_reserva(sala, inicio, fim, responsavel)
+    return ReservaOut(
+        reserva=r["id"], sala=sala, inicio=inicio, fim=fim, responsavel=responsavel,
+        politica=dominio.POLITICA_VERSAO,
+    )
+
+
+def _exigir_elicitation_form(ctx: Context) -> None:
+    """Sem a capability de elicitation em form mode, não há pergunta: -32021 (HTTP 400)."""
+    caps = ctx.client_capabilities
+    elicitation = caps.elicitation if caps is not None else None
+    if elicitation is not None and (elicitation.form is not None or elicitation.url is None):
+        return  # `elicitation: {}` sem modos conta como form; só `url` não conta
+    raise MCPError(
+        code=MISSING_REQUIRED_CLIENT_CAPABILITY,
+        message="Client did not declare the form elicitation capability required by reservar_sala",
+        data={"requiredCapabilities": {"elicitation": {"form": {}}}},
+    )
+
+
+def _perguntar(args: dict, opcoes: list[str]) -> InputRequiredResult:
+    """MRTR, 1ª rodada: devolve a pergunta e o estado. O SDK sela o estado (AES-GCM + validade)
+    antes de enviar; o cliente só vê um token opaco."""
+    estado = {"v": VERSAO_DO_ESTADO, "args": args, "opcoes": opcoes}
+    pergunta = ElicitRequest(
+        params=ElicitRequestFormParams(
+            message=MENSAGEM_DA_PERGUNTA,
+            requested_schema=render_elicitation_schema(_schema_da_escolha(opcoes)),
+        )
+    )
+    return InputRequiredResult(input_requests={CHAVE_DA_PERGUNTA: pergunta}, request_state=json.dumps(estado))
+
+
+def _ler_estado(texto: str) -> dict:
+    """O estado chega já verificado e decifrado pelo SDK; aqui só conferimos a forma."""
+    try:
+        estado = json.loads(texto)
+        if estado["v"] != VERSAO_DO_ESTADO:
+            raise ValueError("versao")
+        return {"args": dict(estado["args"]), "opcoes": list(estado["opcoes"])}
+    except (ValueError, KeyError, TypeError):
+        raise MCPError(code=INVALID_PARAMS, message="Invalid or expired requestState") from None
+
+
+@mcp.tool(description="Reserva uma sala. Se o intervalo estiver ocupado, pergunta qual alternativa usar.")
+def reservar_sala(sala: str, inicio: str, fim: str, responsavel: str, ctx: Context) -> ReservaOut | InputRequiredResult:
+    # ---- retry (2ª rodada): o pedido é reconstruído do requestState, não dos argumentos reenviados
+    if ctx.request_state is not None:
+        estado = _ler_estado(ctx.request_state)
+        args, opcoes = estado["args"], estado["opcoes"]
+        resposta = (ctx.input_responses or {}).get(CHAVE_DA_PERGUNTA)
+        if not isinstance(resposta, ElicitResult):  # retry sem resposta: repete a mesma pergunta
+            _exigir_elicitation_form(ctx)
+            return _perguntar(args, opcoes)
+        if resposta.action != "accept":  # decline ou cancel: conclui sem reservar
+            return ReservaOut(reservado=False, motivo="recusado")
+        escolhida = (resposta.content or {}).get("sala")
+        if escolhida not in opcoes:  # só vale uma das alternativas seladas
+            raise ToolError(f"Escolha invalida: {escolhida}. Alternativas: {', '.join(opcoes)}")
+        return _reservar(escolhida, args["inicio"], args["fim"], args["responsavel"])
+
+    # ---- 1ª rodada
     try:
         ini, fi = dominio.validar(sala, inicio, fim)
     except dominio.RegraVioladaError as e:
         raise ToolError(str(e)) from None
     if not dominio.conflitos(sala, ini, fi):
-        return None
+        return _reservar(sala, inicio, fim, responsavel)
     opcoes = dominio.alternativas(sala, ini, fi)
     if not opcoes:
         raise ToolError(dominio.ERRO_SEM_ALTERNATIVA)
-    return Elicit("A sala pedida esta ocupada nesse intervalo. Escolha uma alternativa.", _schema_da_escolha(opcoes))
-
-
-@mcp.tool(description="Reserva uma sala. Se o intervalo estiver ocupado, pergunta qual alternativa usar.")
-def reservar_sala(
-    sala: str,
-    inicio: str,
-    fim: str,
-    responsavel: str,
-    escolha: Annotated[ElicitationResult[EscolhaDeSala], Resolve(escolha_de_sala)],
-) -> ReservaOut:
-    if isinstance(escolha, (DeclinedElicitation, CancelledElicitation)):
-        return ReservaOut(reservado=False, motivo="recusado")
-    destino = escolha.data.sala if escolha.data is not None else sala
-    # Revalida a sala final: entre a pergunta e o retry, ela pode ter sido ocupada.
-    ini, fi = dominio.validar(destino, inicio, fim)
-    if dominio.conflitos(destino, ini, fi):
-        raise ToolError(f"Sala ocupada no intervalo: {destino}")
-    r = dominio.criar_reserva(destino, inicio, fim, responsavel)
-    return ReservaOut(
-        reserva=r["id"], sala=destino, inicio=inicio, fim=fim, responsavel=responsavel,
-        politica=dominio.POLITICA_VERSAO,
-    )
+    _exigir_elicitation_form(ctx)
+    args = {"sala": sala, "inicio": inicio, "fim": fim, "responsavel": responsavel}
+    return _perguntar(args, opcoes)
 
 
 if __name__ == "__main__":
